@@ -274,8 +274,8 @@ func (e *Entry) ModuleDataTable(pclntabVA uint64, runtimeVersion string, layoutV
 			// Go 1.20 through 1.25 share the 1.20 moduledata layout.
 			// Go 1.26 introduced epclntab, shifting textsectmap and subsequent fields.
 			// Try 1.20 first to avoid false-positive minpc matches on older binaries,
-			// then fall back to 1.26.
-			runtimeVersions = []string{"1.20", "1.26"}
+			// then fall back to 1.26, then 1.27 (typelinks/itablinks replaced by typedesclen/itab ranges).
+			runtimeVersions = []string{"1.20", "1.26", "1.27"}
 		} else {
 			runtimeVersions = []string{layoutVersion}
 		}
@@ -300,7 +300,7 @@ func (e *Entry) ModuleDataTable(pclntabVA uint64, runtimeVersion string, layoutV
 
 		for _, runtimeVersion := range runtimeVersions {
 			switch runtimeVersion {
-			case "1.26", "1.25", "1.24", "1.23", "1.22", "1.21", "1.20", "1.19", "1.18":
+			case "1.27", "1.26", "1.25", "1.24", "1.23", "1.22", "1.21", "1.20", "1.19", "1.18":
 				// Parse moduledata using generic layout-based parser
 				mdIntermediate, err := parseModuleDataGeneric(moduleDataCandidate.Moduledata, runtimeVersion, layoutVersion, is64bit, littleendian)
 				if err != nil {
@@ -549,6 +549,8 @@ func (e *Entry) readRTypeName(runtimeVersion string, typeFlags tflag, namePtr ui
 	case "1.25":
 		fallthrough
 	case "1.26":
+		fallthrough
+	case "1.27":
 		flag_raw, err := e.raw.read_memory(namePtr, 1)
 		if err != nil {
 			return "", "", fmt.Errorf("Failed to read name")
@@ -1169,6 +1171,8 @@ func (e *Entry) ParseType_impl(runtimeVersion string, moduleData *ModuleData, ty
 		case "1.25":
 			fallthrough
 		case "1.26":
+			fallthrough
+		case "1.27":
 			var methodsStartAddr uint64 = typeAddress + uint64(_type.baseSize) + ptrSize
 			var methods GoSlice64 = GoSlice64{}
 			if is64bit {
@@ -1340,6 +1344,8 @@ func (e *Entry) ParseType_impl(runtimeVersion string, moduleData *ModuleData, ty
 		case "1.25":
 			fallthrough
 		case "1.26":
+			fallthrough
+		case "1.27":
 			// type structType struct {
 			// 	rtype
 			// 	pkgPath name // pointer
@@ -1535,6 +1541,27 @@ func (e *Entry) ParseTypeLinks(runtimeVersion string, moduleData *ModuleData, is
 		return types, nil
 	}
 
+	// Go 1.27+: no typelinks slice, walk the contiguous type descriptors like runtime.moduleTypelinks
+	if moduleData.Typedesclen != 0 {
+		// the linker pads the start of the region by one pointer
+		td := moduleData.Types + ptrSize
+		end := moduleData.Types + moduleData.Typedesclen
+		for td < end {
+			td = (td + ptrSize - 1) &^ (ptrSize - 1)
+			size, err := e.typeDescriptorSize127(td, is64bit, littleendian)
+			if err != nil {
+				break // sizes unknown past here, can't resync
+			}
+
+			parsed, err := e.ParseType(runtimeVersion, moduleData, td, is64bit, littleendian)
+			if err == nil {
+				types = append(types, parsed...)
+			}
+			td += size
+		}
+		return types, nil
+	}
+
 	// Modern layout, the typelinks is an array of offsets
 	for i := 0; i < int(moduleData.Typelinks.Len); i++ {
 		// array of int32 offsets into moduleData.Types
@@ -1574,12 +1601,29 @@ func (e *Entry) ParseITabLinks(runtimeVersion string, moduleData *ModuleData, is
 		ptrSize = 4
 	}
 
-	for i := 0; i < int(moduleData.ITablinks.Len); i++ {
-		itabAddr, err := e.ReadPointerSizeMem(uint64(moduleData.ITablinks.Data)+ptrSize*uint64(i), is64bit, littleendian)
-		if err != nil {
-			continue
+	var itabAddrs []uint64
+	if moduleData.Itabsize != 0 {
+		// Go 1.27+: no itablinks slice, walk the contiguous itabs like runtime.addModuleItabs
+		itabAddr := moduleData.Types + moduleData.Itaboffset
+		end := itabAddr + moduleData.Itabsize
+		for itabAddr < end {
+			size, err := e.itabSize127(itabAddr, is64bit, littleendian)
+			if err != nil {
+				break
+			}
+			itabAddrs = append(itabAddrs, itabAddr)
+			itabAddr += size
 		}
+	} else {
+		for i := 0; i < int(moduleData.ITablinks.Len); i++ {
+			itabAddr, err := e.ReadPointerSizeMem(uint64(moduleData.ITablinks.Data)+ptrSize*uint64(i), is64bit, littleendian)
+			if err == nil {
+				itabAddrs = append(itabAddrs, itabAddr)
+			}
+		}
+	}
 
+	for _, itabAddr := range itabAddrs {
 		interfaceAddr, err := e.ReadPointerSizeMem(itabAddr, is64bit, littleendian)
 		if err != nil {
 			continue
@@ -1615,6 +1659,107 @@ func (e *Entry) ParseITabLinks(runtimeVersion string, moduleData *ModuleData, is
 		}
 	}
 	return types, nil
+}
+
+// typeDescriptorSize127 mirrors abi.Type.DescriptorSize for Go 1.27: the contiguous
+// size of a type descriptor, including its uncommon type and trailing arrays.
+func (e *Entry) typeDescriptorSize127(addr uint64, is64bit bool, littleendian bool) (uint64, error) {
+	var p uint64 = 4
+	if is64bit {
+		p = 8
+	}
+	var bo binary.ByteOrder = binary.BigEndian
+	if littleendian {
+		bo = binary.LittleEndian
+	}
+	alignUp := func(n uint64) uint64 { return (n + p - 1) &^ (p - 1) }
+
+	// abi.Type: Size_, PtrBytes, Hash(4), TFlag, Align_, FieldAlign_, Kind_, Equal, GCData, Str(4), PtrToThis(4)
+	base := 4*p + 16
+	hdr, err := e.raw.read_memory(addr, base)
+	if err != nil {
+		return 0, err
+	}
+	tflag := tflag(hdr[2*p+4])
+	kind := Kind(hdr[2*p+7] & 0x1f)
+
+	var size, add uint64
+	switch kind {
+	case Array:
+		size = base + 3*p
+	case Chan:
+		size = base + 2*p
+	case Func:
+		size = alignUp(base + 4)
+		counts, err := e.raw.read_memory(addr+base, 4)
+		if err != nil {
+			return 0, err
+		}
+		add = uint64(bo.Uint16(counts)+bo.Uint16(counts[2:])&0x7fff) * p
+	case Interface:
+		size = base + 4*p
+		n, err := e.ReadPointerSizeMem(addr+base+2*p, is64bit, littleendian) // {PkgPath, Methods/Fields slice}.len
+		if err != nil {
+			return 0, err
+		}
+		add = n * 8 // abi.Imethod
+	case Map:
+		// Key, Elem, Group, Hasher, GroupSize, KeysOff, KeyStride, ElemsOff, ElemStride, ElemOff, Flags(4)
+		size = alignUp(base + 10*p + 4)
+	case Pointer, Slice:
+		size = base + p
+	case Struct:
+		size = base + 4*p
+		n, err := e.ReadPointerSizeMem(addr+base+2*p, is64bit, littleendian) // {PkgPath, Methods/Fields slice}.len
+		if err != nil {
+			return 0, err
+		}
+		add = n * 3 * p // abi.StructField
+	case Bool, Int, Int8, Int16, Int32, Int64, Uint, Uint8, Uint16, Uint32, Uint64, Uintptr,
+		Float32, Float64, Complex64, Complex128, String, UnsafePointer:
+		size = base
+	default:
+		return 0, fmt.Errorf("invalid type kind %d at 0x%x", kind, addr)
+	}
+
+	var mcount uint64
+	if tflag&tflagUncommon != 0 {
+		// abi.UncommonType: PkgPath(4), Mcount(2), Xcount(2), Moff(4), _(4)
+		u, err := e.raw.read_memory(addr+size, 16)
+		if err != nil {
+			return 0, err
+		}
+		mcount = uint64(bo.Uint16(u[4:]))
+		size += 16
+	}
+	return size + add + mcount*16, nil // abi.Method is 16 bytes
+}
+
+// itabSize127 mirrors abi.ITab.Size for Go 1.27.
+func (e *Entry) itabSize127(addr uint64, is64bit bool, littleendian bool) (uint64, error) {
+	var p uint64 = 4
+	if is64bit {
+		p = 8
+	}
+	// Inter, Type, Hash(4, padded to p), Fun[1]
+	size := 4 * p
+	fun0, err := e.ReadPointerSizeMem(addr+3*p, is64bit, littleendian)
+	if err != nil {
+		return 0, err
+	}
+	if fun0 == 0 {
+		return size, nil
+	}
+	inter, err := e.ReadPointerSizeMem(addr, is64bit, littleendian)
+	if err != nil {
+		return 0, err
+	}
+	// abi.InterfaceType: Type, PkgPath, Methods slice -> len at base+2p
+	nmethods, err := e.ReadPointerSizeMem(inter+4*p+16+2*p, is64bit, littleendian)
+	if err != nil || nmethods == 0 {
+		return 0, fmt.Errorf("bad itab at 0x%x", addr)
+	}
+	return size + (nmethods-1)*p, nil
 }
 
 func (e *Entry) Text() (uint64, []byte, error) {

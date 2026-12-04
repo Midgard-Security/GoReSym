@@ -37,6 +37,10 @@ const (
 	// FuncTab fields
 	FieldEntryoffset // 22
 	FieldFuncoffset  // 23
+	// Go 1.27+ moduledata fields (typelinks/itablinks slices were removed)
+	FieldTypedesclen // 24
+	FieldItaboffset  // 25
+	FieldItabsize    // 26
 )
 
 // String representation for debugging/logging
@@ -90,6 +94,12 @@ func (f FieldName) String() string {
 		return "Entryoffset"
 	case FieldFuncoffset:
 		return "Funcoffset"
+	case FieldTypedesclen:
+		return "Typedesclen"
+	case FieldItaboffset:
+		return "Itaboffset"
+	case FieldItabsize:
+		return "Itabsize"
 	default:
 		return "Unknown"
 	}
@@ -184,7 +194,7 @@ func getFieldOffsetFromList(fields []FieldInfo, fieldName FieldName, is64bit boo
 // getModuleDataLayout returns the layout for a given Go version
 // Multiple versions may share the same layout.
 // Note: Versions like "1.21" and "1.22" are "fake" layout versions.
-// Go stopped bumping the pclntab magic byte after 1.20, so 1.20-1.26 all share the same layoutVersion ("1.20").
+// Go stopped bumping the pclntab magic byte after 1.20, so 1.20-1.27 all share the same layoutVersion ("1.20").
 // However, the internal moduledata struct continued to change (e.g., offsets shifted in 1.22).
 // We use the runtimeVersion (extracted from buildinfo) to map to these fake layout versions
 // so we can correctly parse the shifted fields.
@@ -192,6 +202,8 @@ func getModuleDataLayout(runtimeVersion string) *ModuleDataLayout {
 	// Map version to layout name (many versions share layouts)
 	layoutName := runtimeVersion
 	switch runtimeVersion {
+	case "1.27":
+		layoutName = "1.27"
 	case "1.26":
 		layoutName = "1.22"
 	case "1.25", "1.24", "1.23", "1.22", "1.21":
@@ -231,7 +243,7 @@ func IsValidLayoutForRuntime(layoutVersion, runtimeVersion string) bool {
 
 	expectedLayout := runtimeVersion
 	switch runtimeVersion {
-	case "1.26", "1.25", "1.24", "1.23", "1.22", "1.21":
+	case "1.27", "1.26", "1.25", "1.24", "1.23", "1.22", "1.21":
 		expectedLayout = "1.20" // pclntab magic 1.20 is used for 1.20+
 	case "1.20":
 		expectedLayout = "1.20"
@@ -279,6 +291,20 @@ var functabLayoutLegacy = &StructLayout{
 // moduleDataLayouts defines field layouts for different Go versions
 // Only fields that GoReSym actually uses are included
 var moduleDataLayouts = map[string]*ModuleDataLayout{
+	"1.27": {
+		Version: "1.27",
+		Fields: []FieldInfo{
+			{Name: FieldFtab, Offset64: 128, Offset32: 64, Type: FieldTypeSlice},
+			{Name: FieldMinpc, Offset64: 160, Offset32: 80, Type: FieldTypePvoid},
+			{Name: FieldText, Offset64: 176, Offset32: 88, Type: FieldTypePvoid},
+			{Name: FieldTypes, Offset64: 296, Offset32: 148, Type: FieldTypePvoid},
+			{Name: FieldTypedesclen, Offset64: 304, Offset32: 152, Type: FieldTypePvoid},
+			{Name: FieldEtypes, Offset64: 312, Offset32: 156, Type: FieldTypePvoid},
+			{Name: FieldItaboffset, Offset64: 320, Offset32: 160, Type: FieldTypePvoid},
+			{Name: FieldItabsize, Offset64: 328, Offset32: 164, Type: FieldTypePvoid},
+			{Name: FieldTextsectmap, Offset64: 360, Offset32: 180, Type: FieldTypeSlice},
+		},
+	},
 	"1.22": {
 		Version: "1.22",
 		Fields: []FieldInfo{
@@ -446,6 +472,9 @@ type ModuleDataIntermediate struct {
 	Textsectmap GoSlice64
 	Typelinks   GoSlice64
 	Itablinks   GoSlice64
+	Typedesclen uint64
+	Itaboffset  uint64
+	Itabsize    uint64
 }
 
 // parseModuleDataGeneric parses moduledata from raw bytes using layout tables
@@ -502,6 +531,12 @@ func parseModuleDataGeneric(rawData []byte, runtimeVersion string, layoutVersion
 		case FieldItablinks:
 			data, len := readSlice(rawData, offset, is64bit, littleendian)
 			md.Itablinks = GoSlice64{Data: pvoid64(data), Len: len}
+		case FieldTypedesclen:
+			md.Typedesclen = readPointer(rawData, offset, is64bit, littleendian)
+		case FieldItaboffset:
+			md.Itaboffset = readPointer(rawData, offset, is64bit, littleendian)
+		case FieldItabsize:
+			md.Itabsize = readPointer(rawData, offset, is64bit, littleendian)
 		}
 	}
 
@@ -582,6 +617,10 @@ func (e *Entry) validateAndConvertModuleData(
 		ETypes:    md.Etypes,
 		Typelinks: md.Typelinks,
 		ITablinks: md.Itablinks,
+		// Go 1.27+
+		Typedesclen: md.Typedesclen,
+		Itaboffset:  md.Itaboffset,
+		Itabsize:    md.Itabsize,
 	}
 
 	return result, ignorelist, nil
@@ -777,7 +816,7 @@ func getRtypeLayout(runtimeVersion string) *RtypeLayout {
 		rTypeLayout = "1.7"
 	case "1.14", "1.15", "1.16", "1.17", "1.18", "1.19":
 		rTypeLayout = "1.14"
-	case "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26":
+	case "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26", "1.27":
 		rTypeLayout = "1.20"
 	default:
 		return nil
