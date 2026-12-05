@@ -1,6 +1,3 @@
-# Archived
-This repository is archived. No further public development will occur. Please fork if you wish to continue with improvements.
-
 # GoReSym
 ![GoReSym Logo](./goresym_scaled.png)
 
@@ -12,11 +9,12 @@ The upstream Go runtime code is extended to handle:
 * binaries that split single data ranges across multiple sections
 * the location of the `moduledata` structure
 
+> **Fork notice:** This is a maintained fork of [mandiant/GoReSym](https://github.com/mandiant/GoReSym), which was archived by its owner on December 2, 2026. Development continues here, starting with support for Go 1.27. Please open issues and pull requests on [Midgard-Security/GoReSym](https://github.com/Midgard-Security/GoReSym). The Go module path is still `github.com/mandiant/GoReSym`, so existing imports and builds keep working.
 
 # Usage
 Refer to https://www.mandiant.com/resources/blog/golang-internals-symbol-recovery for reverse engineering details and example usage.
 
-You can download pre-built `linux`, `macos`, and `windows` GoReSym binaries from the [Releases tab](https://github.com/mandiant/GoReSym/releases/).
+You can download pre-built `linux`, `macos`, and `windows` GoReSym binaries from the [Releases tab](https://github.com/Midgard-Security/GoReSym/releases/).
 
 To build from source with a recent Go compiler, invoke the Go compiler:
 
@@ -83,7 +81,7 @@ Here are all the available flags:
 * `-human` (optional) flag will print a flat text listing instead of JSON. Especially useful when printing structure and interface types.
 * `-about` (optional) flag with print out license information
   
-To import this information into IDA Pro you can run the script found in [https://github.com/mandiant/GoReSym/blob/master/IDAPython/goresym_rename.py](IDAPython/goresym_rename.py). It will read a json file produced by GoReSym and set symbols/labels in IDA.
+To import this information into IDA Pro you can run the script found in [IDAPython/goresym_rename.py](IDAPython/goresym_rename.py). It will read a json file produced by GoReSym and set symbols/labels in IDA.
     
 # Version Support
 As the Go compiler and runtime have changed, so have the embedded metadata structures. GoReSym supports the following combinations of Go releases & metadata:
@@ -92,6 +90,7 @@ As the Go compiler and runtime have changed, so have the embedded metadata struc
 * `pclntab` parsing: >= Go 1.2
 * `moduledata` location: >= Go 1.2
 * `moduledata` type parsing: >= Go 1.5
+* latest supported Go runtime: 1.27
 
 The `moduledata` table used to extract types doesn't exist prior to Go 1.5, so this library will never support extracting types from very old Go versions.
 
@@ -118,6 +117,7 @@ Ignoring some trivial changes, most new logic exists in `/objfile`. For example,
 * `buildID` Legacy bug: [golang/go#50809](https://github.com/golang/go/issues/50809)
 
 # Changes
+*   (fork) Added parsing support for Go 1.27 binaries. Go 1.27 removed the `typelinks`/`itablinks` slices from `moduledata`, so types and itabs are now found by walking the `typedesclen` and `itaboffset`/`itabsize` regions, the same way the runtime does.
 *   Added parsing support for Go 1.24 binaries while retaining compatibility with older 1.2 layouts.
 *   GoReSym will now also attempt to find the pclntab based on a signature of the `runtime_modulesinit` initialization method and attempt to repair the pclntab magic (in cases where the pclntab magic has been modified).
 *   Extended `pcln()` functions in `objfile/<fileformat>` to support byte scanning the `pclntab` magic
